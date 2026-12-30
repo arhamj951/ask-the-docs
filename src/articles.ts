@@ -22,3 +22,25 @@ Every member gets 100 free black-and-white pages of printing a month. Colour pri
 
 Return your key card to the front desk on your last day. A lost or unreturned key card is charged at £20.` },
 ];
+
+export interface Starter { q: string; article: string | null; next?: string }
+
+/** One question per topic, each with a natural follow-up. The last isn't covered by the articles, to show what happens then. */
+export const STARTERS: Starter[] = [
+  { q: 'Can I get in at the weekend?', article: 'hours', next: 'What about Flex members?' },
+  { q: 'What happens if I cancel a room booking late?', article: 'rooms', next: 'And how far ahead can I book one?' },
+  { q: 'How much is colour printing?', article: 'wifi', next: 'Is black and white free?' },
+  { q: 'How do I cancel my membership?', article: 'cancel', next: "And if I don't return my key card?" },
+  { q: 'Is there parking?', article: null },
+];
+
+const sampleIds = new Set(ARTICLES.map((a) => a.id));
+export const allSample = (articles: Article[]) => articles.length > 0 && articles.every((a) => sampleIds.has(a.id));
+
+/** Sample questions for sample articles that are still there, then one simple question per article people added. */
+export function startersFor(articles: Article[]): Starter[] {
+  const ids = new Set(articles.map((a) => a.id));
+  const own = articles.filter((a) => !sampleIds.has(a.id)).slice(-3).map((a) => ({ q: `What does "${a.title}" say?`, article: a.id }));
+  const samples = STARTERS.filter((s) => (s.article ? ids.has(s.article) : !own.length && ids.size > 0));
+  return [...own, ...samples].slice(0, 5);
+}

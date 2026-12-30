@@ -1,127 +1,213 @@
-import { useMemo, useRef, useState } from 'react';
-import { search, toPassages, type Article, type Passage } from './lib/search';
-import type { Checked } from './lib/answer';
-import { ask } from './ai';
-import { ARTICLES, ORG } from './articles';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ask as askAI } from './ai';
+import { ARTICLES, ORG, STARTERS, allSample, startersFor } from './articles';
+import { Articles, type Draft, type View } from './components/Articles';
+import { Conversation } from './components/Conversation';
+import { Found } from './components/Found';
+import { Notice, type Note } from './components/Notice';
+import { useFileDrop } from './components/useFileDrop';
+import { MAX_TURNS, earlierQuestions, exchanges, parseTurns, settle, type Outcome, type Turn } from './lib/conversation';
+import { MAX_CHARS, addFiles, canRead, describeAdded, parseArticles, putArticle, type FileText } from './lib/library';
+import { MAX_QUESTION, retrieve } from './lib/retrieve';
+import { buildIndex, toPassages, type Article, type Passage } from './lib/search';
+import { KEYS, load, save } from './lib/store';
 
 const REPO = 'https://github.com/arhamj951/ask-the-docs';
-const EXAMPLES = ['Can I get in at the weekend?', 'What happens if I cancel a room booking late?', 'How much is colour printing?', 'Is there parking?'];
+const TABS = [['articles', 'Articles'], ['found', 'How it was found']] as const;
+type Tab = (typeof TABS)[number][0];
 
-type State =
-  | { s: 'idle' }
-  | { s: 'asking'; q: string }
-  | { s: 'done'; q: string; result: Checked; sent: Passage[] }
-  | { s: 'error'; q: string; sent: Passage[] }
-  | { s: 'nomatch'; q: string };
-
-const toText = (articles: Article[]) => articles.map((a) => `# ${a.title}\n\n${a.body}`).join('\n\n');
-function fromText(text: string): Article[] {
-  return text.split(/^#\s+/m).map((chunk) => chunk.trim()).filter(Boolean).map((chunk, i) => {
-    const [title, ...rest] = chunk.split('\n');
-    return { id: `a${i}`, title: title!.trim(), body: rest.join('\n').trim() };
-  }).filter((a) => a.body);
-}
+const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const oneColumn = () => matchMedia('(max-width: 900px)').matches;
 
 export function App() {
-  const [articles, setArticles] = useState(ARTICLES);
-  const [draft, setDraft] = useState(() => toText(ARTICLES));
-  const [question, setQuestion] = useState('');
-  const [state, setState] = useState<State>({ s: 'idle' });
-  const [focus, setFocus] = useState<number | null>(null);
+  const [articles, setArticles] = useState(() => parseArticles(load(KEYS.articles)) ?? ARTICLES);
+  const [turns, setTurns] = useState(() => parseTurns(load(KEYS.turns)));
+  const [selected, setSelected] = useState<string | null>(() => turns.at(-1)?.id ?? null);
+  const [tab, setTab] = useState<Tab>('articles');
+  const [view, setView] = useState<View>({ v: 'list' });
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [failed, setFailed] = useState({ articles: false, turns: false });
   const ctrl = useRef<AbortController | null>(null);
-  const passages = useMemo(() => toPassages(articles), [articles]);
+  const side = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
 
-  async function run(q: string) {
-    q = q.trim();
-    if (!q) return;
-    setQuestion(q); setFocus(null);
-    const sent = search(passages, q, 5).map((r) => r.passage);
-    if (!sent.length) { setState({ s: 'nomatch', q }); return; }
-    ctrl.current?.abort();
-    const c = new AbortController(); ctrl.current = c;
-    const timer = setTimeout(() => c.abort(), 30_000);
-    setState({ s: 'asking', q });
-    try { setState({ s: 'done', q, result: await ask(q, sent, ORG, c.signal), sent }); }
-    catch (e) { if (ctrl.current !== c) return; console.warn('Ask the Docs: AI unavailable', e); setState({ s: 'error', q, sent }); }
-    finally { clearTimeout(timer); }
+  const index = useMemo(() => buildIndex(toPassages(articles)), [articles]);
+  const starters = useMemo(() => startersFor(articles), [articles]);
+  const busy = turns.some((t) => t.outcome.kind === 'asking');
+  const last = turns.at(-1);
+  const next = last && allSample(articles) ? STARTERS.find((s) => s.q === last.q)?.next ?? null : null;
+
+  useEffect(() => { const ok = save(KEYS.articles, articles); setFailed((f) => ({ ...f, articles: !ok })); }, [articles]);
+  useEffect(() => { const ok = save(KEYS.turns, turns); setFailed((f) => ({ ...f, turns: !ok })); }, [turns]);
+
+  // Moving between views removes the button that was pressed. Give focus somewhere sensible instead of losing it.
+  const firstView = useRef(view);
+  useEffect(() => {
+    if (view !== firstView.current && document.activeElement === document.body) side.current?.querySelector<HTMLElement>('#panel-articles h2')?.focus({ preventScroll: true });
+  }, [view]);
+
+  // Undo steps are kept in order, so taking back several changes in a row always lands on a state that existed.
+  const notify = (note: Note) => setNotes((all) => [...all.filter((n) => n.undo), note]);
+  function undo() {
+    notes.at(-1)?.undo?.();
+    setNotes(notes.slice(0, -1));
   }
 
-  const sent = state.s === 'done' || state.s === 'error' ? state.sent : [];
-  const cited = state.s === 'done' && state.result.found ? new Set(state.result.citations) : new Set<number>();
+  async function run(text: string, retry?: Turn) {
+    const q = text.trim().slice(0, MAX_QUESTION);
+    if (!q || busy || !index.passages.length) return;
+    const before = retry ? turns.slice(0, turns.findIndex((t) => t.id === retry.id)) : turns;
+    const retrieval = retrieve(index, q, earlierQuestions(before));
+    const turn: Turn = { id: retry?.id ?? newId(), q, retrieval, outcome: { kind: retrieval.sent.length ? 'asking' : 'none' } };
+    setTurns(retry ? turns.map((t) => (t.id === turn.id ? turn : t)) : [...turns, turn].slice(-MAX_TURNS));
+    setSelected(turn.id);
+    setTab('found');
+    if (turn.outcome.kind === 'none') return;
+
+    const finish = (outcome: Outcome) => setTurns((all) => all.map((t) => (t.id === turn.id && t.outcome.kind === 'asking' ? { ...t, outcome } : t)));
+    const c = new AbortController();
+    ctrl.current = c;
+    const timer = setTimeout(() => c.abort(), 30_000);
+    try {
+      const result = await askAI(q, retrieval.sent.map((h) => h.passage), allSample(articles) ? ORG : null, retrieval.followUp ? exchanges(before) : [], c.signal);
+      finish({ kind: 'checked', result });
+    } catch (e) {
+      if (!c.signal.aborted) console.warn('Ask the Docs: AI unavailable', e);
+      finish({ kind: 'offline' });
+    } finally { clearTimeout(timer); }
+  }
+
+  function clearConversation() {
+    const old = settle(turns);
+    ctrl.current?.abort();
+    setTurns([]);
+    setSelected(null);
+    notify({ text: 'Conversation cleared.', undo: () => { setTurns((now) => [...old, ...now].slice(-MAX_TURNS)); setSelected((s) => s ?? old.at(-1)?.id ?? null); } });
+  }
+
+  /** Every change to the articles goes through here, so every one can be undone. */
+  function changeArticles(to: Article[], text: string) {
+    const old = articles;
+    setArticles(to);
+    notify({ text, undo: () => { setArticles(old); setView((v) => (v.v === 'edit' ? v : { v: 'list' })); } });
+  }
+
+  function startOver() {
+    const old = { articles, turns: settle(turns), draft };
+    ctrl.current?.abort();
+    setArticles(ARTICLES); setTurns([]); setSelected(null); setDraft(null); setView({ v: 'list' }); setTab('articles');
+    notify({
+      text: 'Back to the sample articles and an empty conversation.',
+      undo: () => { setArticles(old.articles); setTurns(old.turns); setSelected(old.turns.at(-1)?.id ?? null); setDraft(old.draft); setView({ v: 'list' }); },
+    });
+  }
+
+  async function takeFiles(files: File[]) {
+    if (!files.length) return;
+    // UTF-8 uses at most 4 bytes a character, so anything bigger can never fit and isn't worth reading.
+    const read: FileText[] = await Promise.all(files.map(async (f) => ({ name: f.name, text: canRead(f.name) && f.size <= MAX_CHARS * 4 ? await f.text().catch(() => null) : null })));
+    const result = addFiles(latest.current, read, newId);
+    if (result.added.length || result.updated.length) changeArticles(result.articles, describeAdded(result));
+    else notify({ text: describeAdded(result) });
+    setTab('articles');
+    if (!draft) setView({ v: 'list' });
+  }
+  const latest = useRef(articles);
+  latest.current = articles;
+  const dropping = useFileDrop(takeFiles);
+
+  function dropDraft() {
+    if (!draft) return;
+    const saved = articles.find((a) => a.id === draft.id);
+    const changed = saved ? saved.title !== draft.title || saved.body !== draft.body : !!(draft.title.trim() || draft.body.trim());
+    if (changed) notify({ text: 'Your unsaved changes were discarded.', undo: () => { setDraft(draft); setView({ v: 'edit' }); setTab('articles'); } });
+  }
+  function edit(a: Article | null) {
+    if (!a || a.id !== draft?.id) {
+      dropDraft();
+      setDraft(a ? { ...a, isNew: false } : { id: newId(), title: '', body: '', isNew: true });
+    }
+    setView({ v: 'edit' });
+  }
+  function saveDraft() {
+    if (!draft) return;
+    changeArticles(putArticle(articles, draft), `Saved “${draft.title.trim()}”.`);
+    setView({ v: 'read', id: draft.id });
+    setDraft(null);
+  }
+
+  function openPassage(turn: Turn, passage: Passage) {
+    opener.current = document.activeElement as HTMLElement | null;
+    setSelected(turn.id);
+    setTab('articles');
+    setView({ v: 'read', id: passage.articleId, cite: { passage, key: Date.now() } });
+  }
+  function backToAnswer() {
+    const el = opener.current;
+    // The passage may have been opened from the "How it was found" tab, which has to be visible before it can take focus.
+    if (el?.closest('#panel-found')) setTab('found');
+    requestAnimationFrame(() => {
+      const to = el?.isConnected ? el : document.querySelector<HTMLElement>('.turn.selected h3');
+      to?.focus({ preventScroll: true });
+      to?.scrollIntoView({ block: 'center' });
+    });
+  }
+  function explain(turn: Turn) {
+    setSelected(turn.id);
+    setTab('found');
+    requestAnimationFrame(() => {
+      const heading = side.current?.querySelector<HTMLElement>('#panel-found h2');
+      heading?.focus({ preventScroll: true });
+      if (oneColumn()) side.current?.scrollIntoView({ block: 'start' });
+      else heading?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+  function moveTab(e: React.KeyboardEvent) {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const to = tab === 'articles' ? 'found' : 'articles';
+    setTab(to);
+    document.getElementById(`tab-${to}`)?.focus();
+  }
 
   return (
     <div className="app">
       <header className="top">
         <div>
-          <h1>Ask the Docs <span className="proto">Prototype</span></h1>
-          <p className="lede">Ask a question about {ORG}. The answer comes only from its help articles, every claim points to the passage it came from, and when the articles don't say, it tells you so instead of guessing.</p>
+          <h1>Ask the Docs</h1>
+          <p>Answers from your own articles, with every source checked. If it isn't in there, it says so.</p>
         </div>
-        <nav className="top-links"><a className="ghost" href={REPO}>Code on GitHub</a></nav>
+        <nav aria-label="Page">
+          <button className="quiet" onClick={startOver}>Start over</button>
+          <a className="quiet" href={REPO}>Code on GitHub</a>
+          <a className="quiet" href="https://arhamj951.github.io/">By Arham Jamshaid</a>
+        </nav>
       </header>
 
+      <Notice note={notes.at(-1)} onUndo={undo} onDismiss={() => setNotes([])} />
+
       <main className="grid">
-        <section className="panel" aria-labelledby="ask-h">
-          <h2 id="ask-h" className="visually-hidden">Ask a question</h2>
-          <form className="ask" onSubmit={(e) => { e.preventDefault(); run(question); }}>
-            <input aria-label="Your question" placeholder="Ask anything about the space" value={question} onChange={(e) => setQuestion(e.target.value)} maxLength={300} />
-            <button className="primary" disabled={!question.trim() || state.s === 'asking'}>Ask</button>
-          </form>
-          <div className="chips">{EXAMPLES.map((q) => <button key={q} onClick={() => run(q)}>{q}</button>)}</div>
+        <Conversation turns={turns} selected={selected} starters={starters} next={next} busy={busy} hasArticles={index.passages.length > 0}
+          onAsk={run} onClear={clearConversation} onCite={openPassage} onExplain={explain} onRetry={(t) => run(t.q, t)} onStop={() => ctrl.current?.abort()} />
 
-          <div className="answer" aria-live="polite">
-            {state.s === 'idle' && <p className="empty">Try one of the questions above. The last one isn't covered by the articles, to show what happens then.</p>}
-            {state.s === 'asking' && <p className="empty">Searching the articles and writing an answer…</p>}
-            {state.s === 'nomatch' && <p className="none">None of the articles mention anything like that, so there's nothing to answer from.</p>}
-            {state.s === 'error' && <p className="error">The AI didn't respond. The most relevant passages are listed below; try again in a moment.</p>}
-            {state.s === 'done' && (state.result.found ? (
-              <>
-                <p className="said"><Cite text={state.result.answer} onCite={setFocus} /></p>
-                <p className="hint">Each number links to the passage the claim came from.</p>
-              </>
-            ) : (
-              <p className="none">The articles don't answer that. You'd need to ask the front desk.</p>
-            ))}
+        <aside className="panel side" ref={side} aria-label="Articles and working">
+          <div className="tabs" role="tablist" aria-label="Side panel" onKeyDown={moveTab}>
+            {TABS.map(([id, label]) => <button key={id} id={`tab-${id}`} role="tab" aria-selected={tab === id} aria-controls={`panel-${id}`} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)}>{label}</button>)}
           </div>
-
-          {sent.length > 0 && (
-            <div className="sources">
-              <h3>Passages the AI was given</h3>
-              <ol>{sent.map((p) => (
-                <li key={p.id} id={`p${p.id}`} className={`${cited.has(p.id) ? 'cited' : ''} ${focus === p.id ? 'focus' : ''}`}>
-                  <span className="num">[{p.id}]</span>
-                  <div><strong>{p.title}</strong><p>{p.text}</p></div>
-                </li>
-              ))}</ol>
-            </div>
-          )}
-        </section>
-
-        <aside className="panel kb" aria-labelledby="kb-h">
-          <div className="panel-head"><h2 id="kb-h">Help articles</h2><span className="tag">{articles.length} articles · {passages.length} passages</span></div>
-          <ul className="titles">{articles.map((a) => <li key={a.id}>{a.title}</li>)}</ul>
-          <details>
-            <summary>Use your own articles</summary>
-            <p className="hint">Start each article with a line like <code># Title</code>. Everything stays in your browser except the passages sent with each question.</p>
-            <textarea aria-label="Articles" rows={14} value={draft} onChange={(e) => setDraft(e.target.value)} />
-            <div className="actions tight">
-              <button className="secondary" onClick={() => { const a = fromText(draft); if (a.length) { setArticles(a); setState({ s: 'idle' }); } }}>Use these articles</button>
-              <button className="ghost" onClick={() => { setDraft(toText(ARTICLES)); setArticles(ARTICLES); setState({ s: 'idle' }); }}>Reset</button>
-            </div>
-          </details>
+          <div className="side-body" id="panel-articles" role="tabpanel" aria-labelledby="tab-articles" hidden={tab !== 'articles'}>
+            <Articles articles={articles} passageCount={index.passages.length} view={view} draft={draft} saveFailed={failed.articles || failed.turns}
+              setView={setView} setDraft={setDraft} onEdit={edit} onSave={saveDraft} onFiles={takeFiles} onBackToAnswer={backToAnswer}
+              onDiscard={() => { dropDraft(); setDraft(null); setView({ v: 'list' }); }}
+              onDelete={(a) => { changeArticles(articles.filter((x) => x.id !== a.id), `Deleted “${a.title}”.`); setView({ v: 'list' }); }}
+              onSamples={() => changeArticles(ARTICLES, 'Added the sample articles.')} />
+          </div>
+          <div className="side-body" key={selected} id="panel-found" role="tabpanel" aria-labelledby="tab-found" hidden={tab !== 'found'}>
+            <Found turn={turns.find((t) => t.id === selected) ?? null} onOpen={openPassage} />
+          </div>
         </aside>
       </main>
 
-      <footer className="foot">Built by <a href="https://arhamj951.github.io/">Arham Jamshaid</a>. Search runs in your browser; AI only writes the answer, and code checks its citations.</footer>
+      {dropping && <div className="drop"><p>Drop .md or .txt files to add them</p></div>}
     </div>
   );
-}
-
-function Cite({ text, onCite }: { text: string; onCite: (n: number) => void }) {
-  const parts = text.split(/(\[\d+\])/g);
-  return <>{parts.map((part, i) => {
-    const m = part.match(/^\[(\d+)\]$/);
-    if (!m) return part;
-    const n = Number(m[1]);
-    return <a key={i} className="cite" href={`#p${n}`} onClick={() => onCite(n)} aria-label={`Source ${n}`}>{n}</a>;
-  })}</>;
 }
